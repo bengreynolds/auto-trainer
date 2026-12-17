@@ -916,6 +916,8 @@ class AppModel(ObservableObject):
             metadata_path = calib_src_dir.joinpath('calibration_userset.yaml')
             with metadata_path.open() as fh:
                 calib_metadata = yaml.safe_load(fh)
+            logger.info("3d calibration made with a %s board",
+                        calib_metadata.get("board", calibration_FLIR.BOARD_CHECKERBOARD))
             square_size, _, _, _ = calibration_FLIR.get_calibration_info(calib_src_dir.as_posix())
             cam_names = calibration_FLIR.get_video_list(calib_src_dir.as_posix())
             path_offsets = calib_src_dir.joinpath(DEFAULT_CAM_OFFSET_FILE_NAME)

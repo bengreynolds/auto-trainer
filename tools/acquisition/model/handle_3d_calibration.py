@@ -79,6 +79,48 @@ moves = [
     (y, 15.0),
 ]
 
+# a charuco board can be partly out of view (>= 12 corners seen by both cameras): wider moves, from the same start,
+# x down to -20 and z up to -15 (toward the home position, motor 0 at worst, where the stage stops as for x -9.4
+# on some rigs), checked with the agx004/agx008 cameras geometry and within the 0-35 mm travel of agx004/7/8/9.
+charuco_moves = [
+    (x, -20.0),
+    (z, -25.0),
+    (y, 20.0),
+    (x, -9.0),
+    (z, -18.0),
+    (y, 30.0),
+    (x, 5.0),
+    (z, -15.0),
+    (y, 35.0),
+    (x, -10.0),
+    (z, -25.0),
+    (x, -18.0),
+    (y, 25.0),
+    (z, -35.0),
+    (x, -5.0),
+    (y, 35.0),
+    (x, 10.0),
+    (z, -25.0),
+    (y, 25.0),
+    (x, 0.0),
+    (z, -35.0),
+    (y, 15.0),
+    (x, 10.0),
+    (y, 10.0),
+    (z, -25.0),
+    (x, -5.0),
+    (y, 20.0),
+    (z, -35.0),
+    (x, -15.0),
+    (y, 30.0),
+    (z, -20.0),
+    (x, 0.0),
+    (y, 20.0),
+    (z, -30.0),
+    (x, -9.0),
+    (y, 15.0),
+]
+
 
 # start = [
 #     (x, -11.7),
@@ -117,7 +159,8 @@ ambient_params = dict(
 )
 
 
-def process_capture(src_dir, on_frame: Optional[Callable[[int, int, dict], None]] = None) -> dict:
+def process_capture(src_dir, on_frame: Optional[Callable[[int, int, dict], None]] = None,
+                    board: str = calibration_FLIR.BOARD_CHECKERBOARD) -> dict:
     # Can be set to false while refining other variables
     calibrate = True
     # Of no consequence??
@@ -145,6 +188,7 @@ def process_capture(src_dir, on_frame: Optional[Callable[[int, int, dict], None]
         calibrate=calibrate,
         on_frame=on_frame,
         min_pairs=MIN_GOOD_PAIRS,
+        board=board,
     )
 
 
@@ -154,6 +198,7 @@ def make_3d_calib(
     # record_mode: VideoRecordMode = VideoRecordMode.TRIGGER,
     *,
     scale_motor_coords: float = SCALE_MOTOR_COORDS,
+    board: str = calibration_FLIR.BOARD_CHECKERBOARD,
     is_cancelled: Callable[[], bool] = lambda: False,
     on_progress: Callable[[str, int, int], None] = lambda text, value, total: None,  # total=0 for busy
 ) -> Tuple[Path, dict]:
@@ -207,7 +252,9 @@ def make_3d_calib(
     # normal acquisition, this is the x-fold oversampling factor
     oversample = 4
     src_dir = Path(
-        calibration_FLIR.make_new_calibration(square_size, row_ct, col_ct, oversample, sess_path.location))
+        calibration_FLIR.make_new_calibration(square_size, row_ct, col_ct, oversample, sess_path.location,
+                                              suffix="" if board == calibration_FLIR.BOARD_CHECKERBOARD else f"_{board}"))
+    calib_moves = charuco_moves if board == calibration_FLIR.BOARD_CHARUCO else moves
 
     def check_cancelled():
         if is_cancelled():
@@ -308,9 +355,9 @@ def make_3d_calib(
 
         tokens = set()
         # execute each move and wait it's acked before going next
-        for idx, (coord, value) in enumerate(moves):
+        for idx, (coord, value) in enumerate(calib_moves):
             check_cancelled()  # only between moves: a move already sent still completes
-            on_progress(f"Moving: {idx + 1}/{len(moves)}", idx, len(moves))
+            on_progress(f"Moving: {idx + 1}/{len(calib_moves)}", idx, len(calib_moves))
             logger.verbose("coord-%s -> %s", coord, value)
             tokens.clear()
             with hard.wait_pending_command_acked(tokens):
@@ -318,7 +365,7 @@ def make_3d_calib(
                 tokens.add(key)
             time.sleep(0.5)
 
-        logger.success("executed %s moves", len(moves))
+        logger.success("executed %s moves", len(calib_moves))
 
         if record_mode == VideoRecordMode.TRIGGER:
             logger.info("Requesting cameras stop recording")
@@ -383,7 +430,7 @@ def make_3d_calib(
             on_progress("Computing calibration (can't be cancelled)", 0, 0)
 
     logger.notice("Processing capture in %s", src_dir)
-    stats = process_capture(src_dir.as_posix(), on_frame=on_frame)
+    stats = process_capture(src_dir.as_posix(), on_frame=on_frame, board=board)
     on_progress("Finishing", 0, 0)
 
     # strip the session prefix from any path in the resulting processed directory:

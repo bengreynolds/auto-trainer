@@ -81,6 +81,7 @@ from tools.autotrainer_version import __version__ as app_version
 from tools.acquisition.model.app_model import AppModel, WatchdogItems
 from tools.acquisition.model.app_model_status import AppModelStatus
 from tools.acquisition.model.handle_3d_calibration import make_3d_calib, Calibration3dCancelled, ambient_params
+from autotrainer.inference.calibration_FLIR import BOARD_CHECKERBOARD, BOARD_CHARUCO
 from tools.acquisition.model.user_preferences import UserPreferences
 from tools.acquisition.view.main_content import MainContent
 from tools.acquisition.view.preferences_dialog import PreferencesDialog
@@ -90,6 +91,7 @@ logger = get_verbose_logger(__name__)
 
 CALIB_3D_LIGHTING_IR = "IR"
 CALIB_3D_LIGHTING_AMBIENT = "Ambient light (longer exposure + gain)"
+CALIB_3D_BOARDS = {"Checkerboard": BOARD_CHECKERBOARD, "ChArUco": BOARD_CHARUCO}
 
 _this_dir = Path(__file__).parent.resolve()
 
@@ -163,7 +165,7 @@ class MainWindow(QMainWindow):
         self._diamond_triangle_calib_run = None
         self._calib_3d_cancel_event: Optional[threading.Event] = None  # not None while a 3d-calib is running
         self._calib_3d_progress_dialog: Optional[QProgressDialog] = None
-        self._calib_3d_lighting = CALIB_3D_LIGHTING_IR  # last one used, for retries
+        self._calib_3d_setup = f"Checkerboard, {CALIB_3D_LIGHTING_IR}"  # board, lighting: last one used, for retries
         self._warned_invalid_dcs_config = False
 
         self._is_special_build_var = os.getenv("AUTOTRAINER_IS_SPECIAL_BUILD")
@@ -832,15 +834,16 @@ class MainWindow(QMainWindow):
             return
         if is_toggled and ask_lighting:
             # the camera settings only apply during the calibration, restored after it.
-            items = [CALIB_3D_LIGHTING_IR, CALIB_3D_LIGHTING_AMBIENT]
+            items = [f"{board}, {lighting}" for board in CALIB_3D_BOARDS
+                     for lighting in (CALIB_3D_LIGHTING_IR, CALIB_3D_LIGHTING_AMBIENT)]
             item, ok = QInputDialog.getItem(
-                self, "3D calibration", "Lighting:", items,
-                items.index(self._calib_3d_lighting), False)
+                self, "3D calibration", "Board, lighting:", items,
+                items.index(self._calib_3d_setup), False)
             if not ok:
                 with signals_blocked(self.make_3d_calib_action):
                     self.make_3d_calib_action.setChecked(False)
                 return
-            self._calib_3d_lighting = item
+            self._calib_3d_setup = item
         if is_toggled and not self._app_model.is_target_status_valid(AppModelStatus.CALIBRATION_3D):
             # e.g. acquisition still stopping: the action is re-enabled as soon as stop is requested.
             with signals_blocked(self.make_3d_calib_action):
@@ -860,8 +863,8 @@ class MainWindow(QMainWindow):
         cancel_event = self._calib_3d_cancel_event = threading.Event()
         # non-modal: progress + cancel, the app stays usable and a retry doesn't need an app restart.
         progress = self._calib_3d_progress_dialog = QProgressDialog("Preparing ..", "Cancel", 0, 0, self)
-        lighting = self._calib_3d_lighting
-        progress.setWindowTitle(f"3D calibration ({lighting})")
+        board_name, lighting = self._calib_3d_setup.split(", ", 1)
+        progress.setWindowTitle(f"3D calibration ({board_name}, {lighting})")
         progress.setWindowModality(Qt.WindowModality.NonModal)
         progress.setMinimumDuration(0)
         progress.setAutoClose(False)
@@ -884,6 +887,7 @@ class MainWindow(QMainWindow):
                 result_dir, stats = make_3d_calib(
                     self._app_model,
                     ambient_params if lighting == CALIB_3D_LIGHTING_AMBIENT else None,
+                    board=CALIB_3D_BOARDS[board_name],
                     is_cancelled=lambda: cancel_event.is_set() or self._closing,
                     on_progress=on_progress,
                 )
@@ -931,7 +935,7 @@ class MainWindow(QMainWindow):
             found = ", ".join(f"{cam} {n}" for cam, n in stats.get("found", {}).items())
             reproj = ", ".join(f"{cam} {err:.3f}" for cam, err in stats.get("reproj_error", {}).items())
             box.setText(
-                f"Lighting: {lighting}\n"
+                f"Board: {board_name}\nLighting: {lighting}\n"
                 f"Good pairs kept: {stats.get('pairs')} of {stats.get('num_frames')} frames\n"
                 f"Corners found in frames: {found}\n"
                 f"Mean re-projection error (px): {reproj}\n"

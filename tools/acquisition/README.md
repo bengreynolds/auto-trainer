@@ -66,6 +66,22 @@ of values that should not be the default is valid.
 ### Output
 * Output Location - location for recorded video files
 
+### 3D Calibration
+Tools -> Make 3D calibration asks for the board and the lighting, the board is mounted on the pellet arm
+(the module holding the diamond removed):
+* Checkerboard - 9 x 7 squares of 4 mm (8 x 6 inner corners), it must be fully seen by both cameras
+* ChArUco - the same squares with a 3 mm marker (`DICT_4X4_50`) in each white one: each corner is identified
+  by its markers, so a view counts with 12 corners or more seen by both cameras. The board moves further
+  (x down to -20 and z up to -15, toward the home position) and the cameras are fitted with square pixels and no k3.
+  To make the board image to print at 100 % (36 x 28 mm, e.g. 2400 dpi):
+  ```
+  python -c "import cv2; from autotrainer.inference.calibration_FLIR import make_charuco_board; cv2.imwrite('charuco.png', make_charuco_board(4, 8, 6).generateImage((3402, 2646)))"
+  ```
+
+Both make the same files, usable by any rig. The method is saved as `board` in `calibration_userset.yaml`
+(checkerboard when absent), shown in the result dialog and logged when the calibration is loaded; the
+session folder of a ChArUco calibration is `4mm_6r_8c_4x_charuco`.
+
 ### Log
 Logs from any module that is not a subprocess.  Additional subprocess log messages can be seen at the command line.
 
