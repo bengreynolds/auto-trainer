@@ -25,8 +25,18 @@ from autotrainer.core.logging import get_verbose_logger
 
 logger = get_verbose_logger(__name__)
 
+# calibration methods (board types), saved as 'board' in calibration_userset.yaml (checkerboard if absent):
+BOARD_CHECKERBOARD = "checkerboard"
+BOARD_CHARUCO = "charuco"  # same squares as the checkerboard + markers in the white ones, can be partly out of view
+CHARUCO_DICTIONARY = cv2.aruco.DICT_4X4_50
+CHARUCO_MARKER_RATIO = 0.75  # marker / square size
+CHARUCO_MIN_CORNERS = 12  # seen by both cameras: more than a row (8), so that they can't be all aligned
+# the board is only translated, never tilted: it poorly constrains the focal length vs principal point and
+# distortion, so square pixels and no k3 (as for these lenses), and LU (~50x faster than SVD with 100+ views):
+CHARUCO_CALIB_FLAGS = cv2.CALIB_FIX_ASPECT_RATIO | cv2.CALIB_FIX_K3 | cv2.CALIB_USE_LU
 
-def make_new_calibration(square_size, row_ct, col_ct, over_x, parent_dir):
+
+def make_new_calibration(square_size, row_ct, col_ct, over_x, parent_dir, suffix=""):
     """
     Creates a new directory for calibration with subdirectories for storing source videos.
 
@@ -39,6 +49,7 @@ def make_new_calibration(square_size, row_ct, col_ct, over_x, parent_dir):
         normal acquisition, this is the x-fold oversampling factor
 
     parent_dir (str): Parent directory where the calibration folder will be created.
+    suffix (str): appended to the folder name, e.g. "_charuco" for the calibration method.
     
     The function will create:
     - A main calibration directory named as '{square_size}mm_{row_ct}r_{col_ct}c'.
@@ -50,7 +61,7 @@ def make_new_calibration(square_size, row_ct, col_ct, over_x, parent_dir):
     """
     
     # Create a descriptive directory name for the calibration
-    src_name = f'{square_size}mm_{row_ct}r_{col_ct}c_{over_x}x'
+    src_name = f'{square_size}mm_{row_ct}r_{col_ct}c_{over_x}x{suffix}'
     calibration_dir = os.path.join(parent_dir, src_name)
 
     # Check if the directory already exists to prevent overwriting
@@ -459,11 +470,34 @@ def _preprocess_gray(gray, gamma):
     return cv2.LUT(gray, lut)
 
 
-def _detect_corners(img, index, cbcol, cbrow, gamma):
+def make_charuco_board(square_size, cbcol, cbrow):
+    """ cbcol, cbrow: inner corners, as for the checkerboard. To print it: board.generateImage(size in px) """
+    return cv2.aruco.CharucoBoard((cbcol + 1, cbrow + 1), square_size, square_size * CHARUCO_MARKER_RATIO,
+                                  cv2.aruco.getPredefinedDictionary(CHARUCO_DICTIONARY))
+
+
+def _detect_charuco_corners(gray, cbcol, cbrow):
+    """ same returned values as _detect_corners, for a charuco board: only the corners seen, in ids order.
+    NB: on the raw image, the checkerboard preprocessing erases the markers. """
+    board = make_charuco_board(1, cbcol, cbrow)
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMinAccuracy = 0.001  # px, default 0.1 stops the corners sub-pixel refinement too early
+    corners, ids, _, _ = cv2.aruco.CharucoDetector(board, detectorParams=params).detectBoard(gray)
+    if ids is None or len(ids) < CHARUCO_MIN_CORNERS:
+        return gray.shape, gray, False, None, None, [], None
+    order = np.argsort(ids.ravel())
+    # score 1: each corner is identified by its markers, no grid to score (and the lens distortion of a corner
+    # of the image would lower it); corrected_points: already refined, shaped like the checkerboard ones.
+    return gray.shape, gray, True, corners[order], 1, corners[order][..., None], ids.ravel()[order]
+
+
+def _detect_corners(img, index, cbcol, cbrow, gamma, board=BOARD_CHECKERBOARD):
     """ per frame part of create_corner_matrix: preprocessing, chessboard corners and their refinement.
-    returns ((h, w), gray, ret, corners, score, corrected_points) """
+    returns ((h, w), gray, ret, corners, score, corrected_points, corners ids) """
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if board == BOARD_CHARUCO:
+        return _detect_charuco_corners(gray, cbcol, cbrow)
     gray = _preprocess_gray(gray, gamma)
 
     # Find the chess board corners
@@ -491,10 +525,10 @@ def _detect_corners(img, index, cbcol, cbrow, gamma):
             except Exception as err:
                 # e.g. no edge found around the corner (blurred frame): cv2.fitLine fails with count > 0 assertion
                 logger.warning(f"Index {index} - c {c} refine failed, err=%s", err)
-    return (h, w), gray, ret, corners, score, corrected_points
+    return (h, w), gray, ret, corners, score, corrected_points, np.arange(cbcol * cbrow)
 
 
-def _detect_frames(cap_list, frame_indices, cbcol, cbrow, gamma):
+def _detect_frames(cap_list, frame_indices, cbcol, cbrow, gamma, board):
     """ yields (index, [_detect_corners() result or None if not read, per camera]) in frame_indices order.
 
     NB: the frames are processed in parallel threads (opencv and numpy release the GIL), ~3.7x faster on AGX,
@@ -512,7 +546,7 @@ def _detect_frames(cap_list, frame_indices, cbcol, cbrow, gamma):
                     cap.set(cv2.CAP_PROP_POS_FRAMES, index)
                 ret, img = cap.read()
                 next_pos[k] = index + 1
-                futures.append(executor.submit(_detect_corners, img, index, cbcol, cbrow, gamma) if ret else None)
+                futures.append(executor.submit(_detect_corners, img, index, cbcol, cbrow, gamma, board) if ret else None)
             pending.append((index, futures))
             if len(pending) >= 2 * n_workers:  # bounded, not to hold the whole videos in memory
                 done_index, done_futures = pending.popleft()
@@ -524,7 +558,8 @@ def _detect_frames(cap_list, frame_indices, cbcol, cbrow, gamma):
 
 def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camera_pos=None,
                          alpha=1, quality=0.9, calibrate=False,
-                         on_frame: Optional[Callable[[int, int, dict], None]] = None, min_pairs: int = 1):
+                         on_frame: Optional[Callable[[int, int, dict], None]] = None, min_pairs: int = 1,
+                         board: str = BOARD_CHECKERBOARD):
     """
     
     src_dir (str): Path created by make_new_calibration
@@ -555,6 +590,9 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
 
     min_pairs: int
         Minimum number of good pairs needed to calibrate, raises RuntimeError if fewer.
+
+    board: str
+        BOARD_CHECKERBOARD or BOARD_CHARUCO, the output files are the same.
 
     Returns a dict: num_frames, found, pairs, and when calibrated reproj_error {cam: mean px}, stereo_rms (px).
     """
@@ -594,6 +632,7 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
     imgpoints = {}  # 2d points in image plane.
     imgpaths = {}
     corpoints = {}  # corrected 2d points
+    corner_ids = {}  # board corners seen, index in objp
     dist_pickle = {}
     stereo_params = {}
     cap_list = []
@@ -603,6 +642,7 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
         imgpoints.setdefault(cam, [])
         imgpaths.setdefault(cam, [])
         corpoints.setdefault(cam, [])
+        corner_ids.setdefault(cam, [])
         dist_pickle.setdefault(cam, [])
         
         # Open the video file
@@ -625,6 +665,7 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
         frame_indices = np.linspace(0, min_tot_frames - 1, num=num_frames, dtype=int)
 
     metadata = {
+    'board': board,
     'alpha': alpha,
     'gamma': gamma,
     'quality': quality,
@@ -641,18 +682,19 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
     centers_prev = [0,0,0,0]
     h = 0
     w = 0
-    for count, (index, cam_results) in enumerate(_detect_frames(cap_list, frame_indices, cbcol, cbrow, gamma)):
+    for count, (index, cam_results) in enumerate(_detect_frames(cap_list, frame_indices, cbcol, cbrow, gamma, board)):
         if on_frame is not None:
             on_frame(count, num_frames, {'found': dict(found), 'pairs': len(keep_list)})
         keep_test = True
         corner_cams = []
         img_cams = []
+        ids_cams = []
         score_count = []
         for cam_result, cam in zip(cam_results, cam_names):
             if cam_result is None:
                 print(f"Warning: Could not read frame at index {index}")
                 continue
-            (h, w), gray, ret, corners, score, corrected_points = cam_result
+            (h, w), gray, ret, corners, score, corrected_points, ids = cam_result
 
             # If found, add object points, image points (after refining them)
             if ret:
@@ -682,6 +724,7 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
                         
                     corner_cams.append(corners)
                     img_cams.append(gray)
+                    ids_cams.append(ids)
                 
             else:
                 filename = f"{cam}_{index}_reject.jpg"
@@ -689,6 +732,10 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
                 print(f"Corners not found: {cam} cam at {index}")
                 keep_test = False
         
+        if keep_test and (len(ids_cams) < 2 or len(np.intersect1d(*ids_cams)) < CHARUCO_MIN_CORNERS):
+            print(f"Not enough corners seen by both cameras at {index}")
+            keep_test = False
+
         if keep_test:
             
             centers = list()
@@ -705,7 +752,7 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
                 centers_prev = centers
                 keep_list.append(index)
                 print(f"Good pair at index {index} - scores: {score_count[0]:.3f} and {score_count[1]:.3f}")
-                for corners, gray, cam in zip(corner_cams, img_cams, cam_names):
+                for corners, gray, ids, cam in zip(corner_cams, img_cams, ids_cams, cam_names):
                     filename = f"{cam}_{index}_corner.jpg"
                     gray_path = os.path.join(str(dir_gray), filename)
                     cv2.imwrite(gray_path, gray)
@@ -721,13 +768,17 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
                     img_shape[cam] = gray.shape[::-1]
                     img = np.stack((gray,) * 3, axis=-1)
                     imgpoints[cam].append(corners)
-                    objpoints[cam].append(objp)
+                    objpoints[cam].append(objp[ids])
+                    corner_ids[cam].append(ids)
                     # Draw the corners and store the images
                     new_width = int(img.shape[1] * over_x)
                     new_height = int(img.shape[0] * over_x)
                     new_size = (new_width, new_height)
                     img = cv2.resize(img, new_size)
-                    img = cv2.drawChessboardCorners(img, (cbcol, cbrow), corners * over_x, int(ret))
+                    if board == BOARD_CHARUCO:
+                        img = cv2.aruco.drawDetectedCornersCharuco(img, corners * over_x, ids)
+                    else:
+                        img = cv2.drawChessboardCorners(img, (cbcol, cbrow), corners * over_x, int(ret))
                     
                     filename = f"{cam}_{index}_corner.jpg"
                     cv2.imwrite(os.path.join(str(path_corners), filename), img)
@@ -743,7 +794,7 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
     stats = {'num_frames': num_frames, 'found': found, 'pairs': len(keep_list)}
     if calibrate and len(keep_list) < max(1, min_pairs):
         found_str = ", ".join(f"{cam} {n}" for cam, n in found.items())
-        raise RuntimeError(f"Only {len(keep_list)} good checkerboard pairs found in {num_frames} frames "
+        raise RuntimeError(f"Only {len(keep_list)} good {board} pairs found in {num_frames} frames "
                            f"(minimum {max(1, min_pairs)}), corners found in: {found_str} frames. "
                            f"Check the board is clearly visible by both cameras during the moves")
 
@@ -756,7 +807,8 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
         # Calibrating each camera
         for cam in cam_names:
             ret, mtx, dist, rvec, tvec = cv2.calibrateCamera(
-                objpoints[cam], imgpoints[cam], img_shape[cam], None, None
+                objpoints[cam], imgpoints[cam], img_shape[cam], None, None,
+                flags=CHARUCO_CALIB_FLAGS if board == BOARD_CHARUCO else 0,
             )
 
             # Save the camera calibration result for later use (we won't use rvecs / tvecs)
@@ -798,6 +850,10 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
         camera_pair = [[cam_names[0], cam_names[1]]]
         for pair in camera_pair:
             print("Computing stereo calibration for " % pair)
+            # only the corners seen by both cameras (all of them with the checkerboard):
+            common_ids = [np.intersect1d(*ids) for ids in zip(corner_ids[pair[0]], corner_ids[pair[1]])]
+            stereo_points = [[points[np.isin(ids, common)] for points, ids, common
+                              in zip(corpoints[cam], corner_ids[cam], common_ids)] for cam in pair]
             (
                 retval,
                 cameraMatrix1,
@@ -809,9 +865,8 @@ def create_corner_matrix(src_dir, num_frames: Optional[int] = 50, gamma=1, camer
                 E,
                 F,
             ) = cv2.stereoCalibrate(
-                objpoints[pair[0]],
-                corpoints[pair[0]],
-                corpoints[pair[1]],
+                [objp[ids] for ids in common_ids],
+                *stereo_points,
                 dist_pickle[pair[0]]["mtx"],
                 dist_pickle[pair[0]]["dist"],
                 dist_pickle[pair[1]]["mtx"],
